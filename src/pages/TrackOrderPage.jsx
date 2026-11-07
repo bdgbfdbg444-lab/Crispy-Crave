@@ -940,7 +940,7 @@ export default function TrackOrderPage({ menuData }) {
             if (mappedStatus === 'Completed' || mappedStatus === 'Cancelled') return null;
 
             const targetDeliveryTime = orderData?.TargetDeliveryTime || orderData?.targetDeliveryTime || orderDetails?.targetDeliveryTime;
-            const targetMinutes = Number(orderData?.TargetDeliveryMinutes || orderData?.targetDeliveryMinutes || orderDetails?.targetDeliveryMinutes || 40);
+            const targetMinutes = Number(orderData?.TargetDeliveryMinutes || orderData?.targetDeliveryMinutes || orderData?.EstimatedMinutes || orderData?.estimatedKitchenMinutes || orderDetails?.targetDeliveryMinutes || 40);
             const rawDate = orderData?.CreatedAt || orderData?.OrderDate || orderDetails?.orderDate;
             let orderDateObj = rawDate ? new Date(rawDate) : new Date();
             if (isNaN(orderDateObj.getTime())) orderDateObj = new Date();
@@ -965,6 +965,11 @@ export default function TrackOrderPage({ menuData }) {
                     ? (lang === 'en' ? `Approximately ~${remainingMinutes} minutes remaining` : `متبقي حوالي ~${remainingMinutes} دقيقة`)
                     : (lang === 'en' ? 'Any moment now!' : 'في أي لحظة الآن! 🛵')}
                 </p>
+                {Boolean((orderData?.DelayMinutes && Number(orderData.DelayMinutes) > 0) || orderData?.ChefNote) && (
+                  <div className="mt-2.5 inline-flex items-center gap-1.5 bg-amber-500/15 text-amber-300 border border-amber-500/30 px-3 py-1 rounded-full text-xs font-bold animate-pulse">
+                    <span>👨‍🍳 {orderData?.ChefNote || (lang === 'en' ? `The chef is adding extra care (+${orderData?.DelayMinutes}m)` : `الشيف يضيف لمسات إتقان إضافية للطلب (+${orderData?.DelayMinutes} د)`)}</span>
+                  </div>
+                )}
               </div>
             );
           } catch(err) {

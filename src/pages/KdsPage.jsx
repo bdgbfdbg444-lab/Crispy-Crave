@@ -3,7 +3,7 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { 
   Flame, Clock, CheckCircle2, X, Lock, Unlock, Volume2, VolumeX, 
   RotateCcw, AlertTriangle, Utensils, Bike, ShoppingBag, Eye, RefreshCw, ChevronRight, Check,
-  ShieldCheck, ShieldAlert, Ban, QrCode, Key, Cpu, MonitorSmartphone, Laptop, Smartphone, HelpCircle, Loader2
+  ShieldCheck, ShieldAlert, Ban, QrCode, Key, Cpu, MonitorSmartphone, Laptop, Smartphone, HelpCircle, Loader2, Plus
 } from 'lucide-react';
 import { db } from '../firebase';
 import { ref, onValue, update } from 'firebase/database';
@@ -470,7 +470,11 @@ export default function KdsPage() {
         elapsedMins,
         orderDate,
         orderKey: val.orderKey,
-        trackingKey: val.trackingKey || cleanId
+        trackingKey: val.trackingKey || cleanId,
+        estimatedKitchenMinutes: val.estimatedKitchenMinutes || val.EstimatedKitchenMinutes || val.EstimatedMinutes || null,
+        delayMinutes: Number(val.delayMinutes || val.DelayMinutes || 0),
+        targetDeliveryMinutes: val.targetDeliveryMinutes || val.TargetDeliveryMinutes || null,
+        targetDeliveryTime: val.targetDeliveryTime || val.TargetDeliveryTime || null
       };
     });
   }, [ordersMap, currentTime]);
@@ -612,6 +616,82 @@ export default function KdsPage() {
       if (soundEnabled && toggledItem?.fireStatus === 'Fired') playKitchenChime();
     } catch (e) {
       alert('خطأ أثناء تعديل حالة الصنف: ' + e.message);
+    }
+  };
+
+  const [delayingOrderId, setDelayingOrderId] = useState(null);
+
+  // Action: Add prep time (+5 mins) if kitchen is experiencing a rush/delay
+  const handleDelayOrder = async (order, minutesToAdd = 5) => {
+    try {
+      setDelayingOrderId(order.id);
+      const currentPrep = Number(order.estimatedKitchenMinutes || timingConfig.effectiveKitchenPrepMinutes || 15);
+      const newPrep = currentPrep + minutesToAdd;
+      const currentDelay = Number(order.delayMinutes || 0) + minutesToAdd;
+
+      // Calculate new target delivery/ready time
+      const baseDate = order.orderDate instanceof Date && !isNaN(order.orderDate.getTime()) ? order.orderDate : new Date();
+      const currentTargetDeliveryMinutes = Number(order.targetDeliveryMinutes || timingConfig.effectiveKitchenPrepMinutes || 25);
+      const newTargetDeliveryMinutes = currentTargetDeliveryMinutes + minutesToAdd;
+      const newTargetTime = new Date(baseDate.getTime() + newTargetDeliveryMinutes * 60000).toISOString();
+
+      const updates = {};
+      updates[`OrderTracking/${order.id}/estimatedKitchenMinutes`] = newPrep;
+      updates[`OrderTracking/${order.id}/delayMinutes`] = currentDelay;
+      updates[`OrderTracking/${order.id}/targetDeliveryMinutes`] = newTargetDeliveryMinutes;
+      updates[`OrderTracking/${order.id}/targetDeliveryTime`] = newTargetTime;
+      updates[`OrderTracking/${order.id}/LastUpdate`] = new Date().toISOString();
+
+      updates[`PublicTracking/${order.id}/estimatedKitchenMinutes`] = newPrep;
+      updates[`PublicTracking/${order.id}/EstimatedMinutes`] = newPrep;
+      updates[`PublicTracking/${order.id}/DelayMinutes`] = currentDelay;
+      updates[`PublicTracking/${order.id}/TargetDeliveryMinutes`] = newTargetDeliveryMinutes;
+      updates[`PublicTracking/${order.id}/TargetDeliveryTime`] = newTargetTime;
+      updates[`PublicTracking/${order.id}/ChefNote`] = `جاري إضافة لمسات الجودة النهائية (+${currentDelay} د)`;
+      updates[`PublicTracking/${order.id}/LastUpdate`] = new Date().toISOString();
+
+      // Sync aliases (e.g. 18, 0018, 0018-ORD) for digital pager & customer tracking
+      const digitMatch = String(order.id).match(/\d+/);
+      if (digitMatch) {
+        const num = parseInt(digitMatch[0], 10);
+        if (!isNaN(num)) {
+          const p4 = String(num).padStart(4, '0');
+          const plain = String(num);
+          const aliases = [p4, plain, `${p4}-ORD`, `${plain}-ORD`, `ORD-${p4}`, `ORD-${plain}`];
+          aliases.forEach(a => {
+            updates[`PublicTracking/${a}/estimatedKitchenMinutes`] = newPrep;
+            updates[`PublicTracking/${a}/EstimatedMinutes`] = newPrep;
+            updates[`PublicTracking/${a}/DelayMinutes`] = currentDelay;
+            updates[`PublicTracking/${a}/TargetDeliveryMinutes`] = newTargetDeliveryMinutes;
+            updates[`PublicTracking/${a}/TargetDeliveryTime`] = newTargetTime;
+            updates[`PublicTracking/${a}/ChefNote`] = `جاري إضافة لمسات الجودة النهائية (+${currentDelay} د)`;
+            updates[`PublicTracking/${a}/LastUpdate`] = new Date().toISOString();
+          });
+        }
+      }
+
+      if (order.orderKey) {
+        updates[`Orders/${order.orderKey}/estimatedKitchenMinutes`] = newPrep;
+        updates[`Orders/${order.orderKey}/delayMinutes`] = currentDelay;
+        updates[`Orders/${order.orderKey}/targetDeliveryMinutes`] = newTargetDeliveryMinutes;
+        updates[`Orders/${order.orderKey}/targetDeliveryTime`] = newTargetTime;
+      }
+
+      // Notify Desktop POS
+      updates[`KitchenUpdates/${order.id}_delay`] = {
+        OrderNumber: order.id,
+        Action: 'DelayPrep',
+        AdditionalMinutes: minutesToAdd,
+        NewEstimatedMinutes: newPrep,
+        Timestamp: new Date().toISOString()
+      };
+
+      await update(ref(db), updates);
+      if (soundEnabled) playKitchenChime();
+    } catch (e) {
+      alert('خطأ في تمديد وقت التحضير: ' + e.message);
+    } finally {
+      setDelayingOrderId(null);
     }
   };
 
@@ -1070,10 +1150,25 @@ export default function KdsPage() {
                             {order.orderType === 'dinein' ? `🍽️ صالة ${order.tableNumber ? `(طاولة ${order.tableNumber})` : ''}` :
                              order.orderType === 'delivery' ? '🛵 دليفري' : '🛍️ تيك أواي'}
                           </span>
+                          {order.delayMinutes > 0 && (
+                            <span className="text-[11px] font-black bg-amber-500/30 text-amber-200 border border-amber-500/50 px-2 py-0.5 rounded-md flex items-center gap-1 animate-pulse">
+                              <span>⏱️ +{order.delayMinutes} د</span>
+                            </span>
+                          )}
                         </div>
 
-                        {/* Elapsed Timer & Quick Action */}
+                        {/* Elapsed Timer, Delay Button & Quick Action */}
                         <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => handleDelayOrder(order, 5)}
+                            disabled={delayingOrderId === order.id}
+                            title="تمديد وقت التحضير +5 دقائق وإخطار العميل فوراً"
+                            className="px-2.5 py-1 bg-amber-500/25 hover:bg-amber-500/40 active:scale-95 text-amber-200 hover:text-white border border-amber-400/40 rounded-lg text-xs font-black transition-all flex items-center gap-1 cursor-pointer disabled:opacity-50 shadow-sm"
+                          >
+                            <Plus size={13} className="text-amber-400" />
+                            <span>5 د (تأخير)</span>
+                          </button>
                           <div className="flex flex-col items-end gap-1">
                             <div className="flex items-center gap-1 font-mono text-sm font-black bg-black/40 px-2.5 py-0.5 rounded-lg">
                               <Clock size={13} className={isUrgent ? 'animate-pulse text-yellow-300' : ''} />
