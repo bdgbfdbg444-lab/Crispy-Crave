@@ -126,15 +126,6 @@ export default function CheckoutPage({ menuData, websiteData }) {
   const deliveryFee = isFreeDeliveryQualified ? 0 : rawDeliveryFee;
   const taxAmount = taxPercentage > 0 ? Math.round((subtotal * (taxPercentage / 100)) * 100) / 100 : 0;
 
-  // Kitchen Prep & Delivery ETA timing calculations
-  const effectiveKitchenMinutes = Number(
-    liveStoreStatus?.effectiveKitchenPrepMinutes ||
-    (liveStoreStatus?.isRushHourMode ? 30 : 15) || 15
-  );
-  const zoneEstimatedDeliveryMinutes = Number(selectedZoneObj?.estimatedDeliveryMinutes || 30);
-  const totalDeliveryEtaMinutes = effectiveKitchenMinutes + zoneEstimatedDeliveryMinutes;
-  const isRushHourActive = Boolean(liveStoreStatus?.isRushHourMode);
-
   // Store Status (Open / Closed)
   const [liveStoreStatus, setLiveStoreStatus] = useState(null);
   useEffect(() => {
@@ -151,6 +142,15 @@ export default function CheckoutPage({ menuData, websiteData }) {
       };
       fetchStoreStatus();
   }, []);
+
+  // Kitchen Prep & Delivery ETA timing calculations
+  const effectiveKitchenMinutes = Number(
+    liveStoreStatus?.effectiveKitchenPrepMinutes ||
+    (liveStoreStatus?.isRushHourMode ? 30 : 15) || 15
+  );
+  const zoneEstimatedDeliveryMinutes = Number(selectedZoneObj?.estimatedDeliveryMinutes || 30);
+  const totalDeliveryEtaMinutes = effectiveKitchenMinutes + zoneEstimatedDeliveryMinutes;
+  const isRushHourActive = Boolean(liveStoreStatus?.isRushHourMode);
 
   const storeStatusEval = checkStoreOpenStatus(liveStoreStatus || menuData?.storeStatus, lang);
   const isStoreOpen = storeStatusEval.isOpen;
