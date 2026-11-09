@@ -352,44 +352,23 @@ export default function KdsPage() {
   useEffect(() => {
     if (deviceAuthState !== 'approved') return;
 
-    // Listen to OrderTracking node
+    // Listen to OrderTracking node (Approved & Sent to Kitchen orders only)
     const trackingRef = ref(db, 'OrderTracking');
     const unsubscribeTracking = onValue(trackingRef, (snapshot) => {
       if (snapshot.exists()) {
-        const data = snapshot.val();
-        setOrdersMap(prev => {
-          const merged = { ...prev };
-          Object.entries(data).forEach(([key, val]) => {
-            if (val && typeof val === 'object') {
-              merged[key] = { ...merged[key], ...val, trackingKey: key };
-            }
-          });
-          return merged;
+        const data = snapshot.val() || {};
+        const freshMap = {};
+        Object.entries(data).forEach(([key, val]) => {
+          if (val && typeof val === 'object') {
+            freshMap[key] = { ...val, trackingKey: key };
+          }
         });
+        setOrdersMap(freshMap);
+      } else {
+        setOrdersMap({});
       }
     }, (err) => {
       console.warn('Firebase OrderTracking listener error:', err?.message || err);
-    });
-
-    // Also listen to incoming Orders node
-    const ordersRef = ref(db, 'Orders');
-    const unsubscribeOrders = onValue(ordersRef, (snapshot) => {
-      if (snapshot.exists()) {
-        const data = snapshot.val();
-        setOrdersMap(prev => {
-          const merged = { ...prev };
-          Object.entries(data).forEach(([key, val]) => {
-            if (val && typeof val === 'object') {
-              const displayId = val.displayOrderId || val.OrderNumber || key;
-              const cleanId = String(displayId).replace(/#/g, '').trim();
-              merged[cleanId] = { ...merged[cleanId], ...val, orderKey: key };
-            }
-          });
-          return merged;
-        });
-      }
-    }, (err) => {
-      console.warn('Firebase Orders listener error:', err?.message || err);
     });
 
     // Listen to SandwichAssemblyGuides node for chef recipes
@@ -414,18 +393,35 @@ export default function KdsPage() {
 
     return () => {
       unsubscribeTracking();
-      unsubscribeOrders();
       unsubscribeGuides();
       unsubscribeTiming();
     };
   }, [deviceAuthState]);
 
-  // Convert raw map to array of normalized orders
+  // Convert raw map to array of normalized orders (deduplicated by clean order ID)
   const ordersList = useMemo(() => {
-    return Object.entries(ordersMap).map(([key, val]) => {
+    const byCleanId = {};
+
+    Object.entries(ordersMap).forEach(([key, val]) => {
+      if (!val || typeof val !== 'object') return;
       const id = val.OrderNumber || val.displayOrderId || key;
       const cleanId = String(id).replace(/#/g, '').trim();
-      const status = val.Status || 'InKitchen';
+      if (!cleanId) return;
+
+      if (byCleanId[cleanId]) {
+        const existingItems = byCleanId[cleanId].Items || byCleanId[cleanId].items || [];
+        const newItems = val.Items || val.items || [];
+        if (newItems.length > existingItems.length) {
+          byCleanId[cleanId] = { ...byCleanId[cleanId], ...val, trackingKey: key };
+        }
+        return;
+      }
+      byCleanId[cleanId] = { ...val, trackingKey: key };
+    });
+
+    return Object.entries(byCleanId).map(([cleanId, val]) => {
+      const rawStatus = val.Status || val.status || '';
+      const status = rawStatus.toLowerCase();
       const orderType = (val.OrderType || val.orderType || 'takeaway').toLowerCase();
       
       // Parse OrderDate
@@ -458,8 +454,8 @@ export default function KdsPage() {
       return {
         id: cleanId,
         displayId: `#${cleanId}`,
-        rawStatus: status,
-        status: status.toLowerCase(),
+        rawStatus: rawStatus || 'InKitchen',
+        status: status || 'inkitchen',
         orderType,
         tableNumber: val.TableNumber || val.tableNumber || '',
         customerName: val.CustomerName || val.customerName || '',
@@ -485,7 +481,7 @@ export default function KdsPage() {
 
     const currentActiveIds = new Set(
       ordersList
-        .filter(o => ['inkitchen', 'new', 'pending', 'preparing'].includes(o.status) && o.items?.length > 0 && o.elapsedMins <= 1440)
+        .filter(o => ['inkitchen', 'preparing', 'accepted'].includes(o.status) && o.items?.length > 0 && o.elapsedMins <= 1440)
         .map(o => o.id)
     );
 
@@ -514,7 +510,7 @@ export default function KdsPage() {
   const activeOrders = useMemo(() => {
     return ordersList
       .filter(o => 
-        ['inkitchen', 'new', 'pending', 'preparing'].includes(o.status) &&
+        ['inkitchen', 'preparing', 'accepted'].includes(o.status) &&
         o.items && o.items.length > 0 &&
         o.elapsedMins <= 1440
       )
