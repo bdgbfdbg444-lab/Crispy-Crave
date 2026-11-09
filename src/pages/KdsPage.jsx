@@ -20,6 +20,48 @@ import {
 } from '../utils/kdsDeviceSecurity';
 
 // Helper to format elapsed kitchen time cleanly
+
+// Helper to extract all sync keys (OrderNumber, trackingKey, webId, trackingToken, numeric aliases)
+function getOrderSyncKeys(order) {
+  const keys = new Set();
+  if (!order) return [];
+
+  // Direct IDs
+  if (order.id) keys.add(String(order.id).replace(/#/g, '').trim());
+  if (order.trackingKey) keys.add(String(order.trackingKey).replace(/#/g, '').trim());
+  if (order.webId) keys.add(String(order.webId).replace(/#/g, '').trim());
+  if (order.trackingToken) keys.add(String(order.trackingToken).trim());
+  if (order.displayId) keys.add(String(order.displayId).replace(/#/g, '').trim());
+
+  // Also parse from order notes if present
+  const notesStr = String(order.notes || '');
+  const webMatch = notesStr.match(/\[WEB:#?([^\]]+)\]/i);
+  if (webMatch && webMatch[1]) keys.add(webMatch[1].trim().replace(/#/g, ''));
+  const trkMatch = notesStr.match(/\[TRK:([^\]]+)\]/i);
+  if (trkMatch && trkMatch[1]) keys.add(trkMatch[1].trim());
+
+  // Numeric permutations and aliases (e.g. 39 -> 0039, 0039-ORD, ORD-0039, 39-ORD, ORD-39)
+  const candidateIds = [order.id, order.trackingKey, order.webId].filter(Boolean);
+  candidateIds.forEach(cand => {
+    const digitMatch = String(cand).match(/\d+/);
+    if (digitMatch) {
+      const num = parseInt(digitMatch[0], 10);
+      if (!isNaN(num)) {
+        const p4 = String(num).padStart(4, '0');
+        const plain = String(num);
+        keys.add(p4);
+        keys.add(plain);
+        keys.add(`${p4}-ORD`);
+        keys.add(`${plain}-ORD`);
+        keys.add(`ORD-${p4}`);
+        keys.add(`ORD-${plain}`);
+      }
+    }
+  });
+
+  return Array.from(keys).filter(Boolean);
+}
+
 function formatElapsed(mins) {
   if (!mins || mins < 0) return '0 د';
   if (mins < 60) return `${mins} دقيقة`;
@@ -451,6 +493,21 @@ export default function KdsPage() {
         items = Object.values(val.items);
       }
 
+      // Extract webId & trackingToken from Notes or direct fields
+      let webId = val.webId || val.WebId || '';
+      let trackingToken = val.trackingToken || val.TrackingToken || '';
+      const notesStr = String(val.Notes || val.notes || '');
+      
+      const webMatch = notesStr.match(/\[WEB:#?([^\]]+)\]/i);
+      if (webMatch && webMatch[1]) {
+        webId = webMatch[1].trim().replace(/#/g, '');
+      }
+      
+      const trkMatch = notesStr.match(/\[TRK:([^\]]+)\]/i);
+      if (trkMatch && trkMatch[1]) {
+        trackingToken = trkMatch[1].trim();
+      }
+
       return {
         id: cleanId,
         displayId: `#${cleanId}`,
@@ -467,6 +524,8 @@ export default function KdsPage() {
         orderDate,
         orderKey: val.orderKey,
         trackingKey: val.trackingKey || cleanId,
+        webId: webId || null,
+        trackingToken: trackingToken || null,
         estimatedKitchenMinutes: val.estimatedKitchenMinutes || val.EstimatedKitchenMinutes || val.EstimatedMinutes || null,
         delayMinutes: Number(val.delayMinutes || val.DelayMinutes || 0),
         targetDeliveryMinutes: val.targetDeliveryMinutes || val.TargetDeliveryMinutes || null,
@@ -559,18 +618,23 @@ export default function KdsPage() {
         fireStatus: 'Fired'
       }));
 
+      const syncKeys = getOrderSyncKeys(order);
       const updates = {};
-      updates[`OrderTracking/${order.id}/Items`] = updatedItems;
+      syncKeys.forEach(k => {
+        updates[`OrderTracking/${k}/Items`] = updatedItems;
+      });
       if (order.orderKey) {
         updates[`Orders/${order.orderKey}/items`] = updatedItems;
       }
       // Instant push notification for Desktop POS
-      updates[`KitchenUpdates/${order.id}`] = {
-        OrderNumber: order.id,
-        Action: 'FireMains',
-        FireStatus: 'Fired',
-        Timestamp: new Date().toISOString()
-      };
+      syncKeys.forEach(k => {
+        updates[`KitchenUpdates/${k}`] = {
+          OrderNumber: order.id,
+          Action: 'FireMains',
+          FireStatus: 'Fired',
+          Timestamp: new Date().toISOString()
+        };
+      });
 
       await update(ref(db), updates);
       if (soundEnabled) playKitchenChime();
@@ -594,19 +658,24 @@ export default function KdsPage() {
 
       const toggledItem = updatedItems[itemIdx];
 
+      const syncKeys = getOrderSyncKeys(order);
       const updates = {};
-      updates[`OrderTracking/${order.id}/Items`] = updatedItems;
+      syncKeys.forEach(k => {
+        updates[`OrderTracking/${k}/Items`] = updatedItems;
+      });
       if (order.orderKey) {
         updates[`Orders/${order.orderKey}/items`] = updatedItems;
       }
-      updates[`KitchenUpdates/${order.id}`] = {
-        OrderNumber: order.id,
-        Action: 'ToggleItemHold',
-        ItemIndex: itemIdx,
-        ItemName: order.items[itemIdx]?.productName || '',
-        FireStatus: toggledItem?.fireStatus || 'Fired',
-        Timestamp: new Date().toISOString()
-      };
+      syncKeys.forEach(k => {
+        updates[`KitchenUpdates/${k}`] = {
+          OrderNumber: order.id,
+          Action: 'ToggleItemHold',
+          ItemIndex: itemIdx,
+          ItemName: order.items[itemIdx]?.productName || '',
+          FireStatus: toggledItem?.fireStatus || 'Fired',
+          Timestamp: new Date().toISOString()
+        };
+      });
 
       await update(ref(db), updates);
       if (soundEnabled && toggledItem?.fireStatus === 'Fired') playKitchenChime();
@@ -630,41 +699,35 @@ export default function KdsPage() {
       const currentTargetDeliveryMinutes = Number(order.targetDeliveryMinutes || timingConfig.effectiveKitchenPrepMinutes || 25);
       const newTargetDeliveryMinutes = currentTargetDeliveryMinutes + minutesToAdd;
       const newTargetTime = new Date(baseDate.getTime() + newTargetDeliveryMinutes * 60000).toISOString();
+      const nowIso = new Date().toISOString();
 
+      const syncKeys = getOrderSyncKeys(order);
       const updates = {};
-      updates[`OrderTracking/${order.id}/estimatedKitchenMinutes`] = newPrep;
-      updates[`OrderTracking/${order.id}/delayMinutes`] = currentDelay;
-      updates[`OrderTracking/${order.id}/targetDeliveryMinutes`] = newTargetDeliveryMinutes;
-      updates[`OrderTracking/${order.id}/targetDeliveryTime`] = newTargetTime;
-      updates[`OrderTracking/${order.id}/LastUpdate`] = new Date().toISOString();
 
-      updates[`PublicTracking/${order.id}/estimatedKitchenMinutes`] = newPrep;
-      updates[`PublicTracking/${order.id}/EstimatedMinutes`] = newPrep;
-      updates[`PublicTracking/${order.id}/DelayMinutes`] = currentDelay;
-      updates[`PublicTracking/${order.id}/TargetDeliveryMinutes`] = newTargetDeliveryMinutes;
-      updates[`PublicTracking/${order.id}/TargetDeliveryTime`] = newTargetTime;
-      updates[`PublicTracking/${order.id}/ChefNote`] = `جاري إضافة لمسات الجودة النهائية (+${currentDelay} د)`;
-      updates[`PublicTracking/${order.id}/LastUpdate`] = new Date().toISOString();
+      syncKeys.forEach(k => {
+        // Update OrderTracking so KDS reflects the new target time and delay minutes
+        updates[`OrderTracking/${k}/estimatedKitchenMinutes`] = newPrep;
+        updates[`OrderTracking/${k}/EstimatedKitchenMinutes`] = newPrep;
+        updates[`OrderTracking/${k}/delayMinutes`] = currentDelay;
+        updates[`OrderTracking/${k}/DelayMinutes`] = currentDelay;
+        updates[`OrderTracking/${k}/targetDeliveryMinutes`] = newTargetDeliveryMinutes;
+        updates[`OrderTracking/${k}/TargetDeliveryMinutes`] = newTargetDeliveryMinutes;
+        updates[`OrderTracking/${k}/targetDeliveryTime`] = newTargetTime;
+        updates[`OrderTracking/${k}/TargetDeliveryTime`] = newTargetTime;
+        updates[`OrderTracking/${k}/LastUpdate`] = nowIso;
 
-      // Sync aliases (e.g. 18, 0018, 0018-ORD) for digital pager & customer tracking
-      const digitMatch = String(order.id).match(/\d+/);
-      if (digitMatch) {
-        const num = parseInt(digitMatch[0], 10);
-        if (!isNaN(num)) {
-          const p4 = String(num).padStart(4, '0');
-          const plain = String(num);
-          const aliases = [p4, plain, `${p4}-ORD`, `${plain}-ORD`, `ORD-${p4}`, `ORD-${plain}`];
-          aliases.forEach(a => {
-            updates[`PublicTracking/${a}/estimatedKitchenMinutes`] = newPrep;
-            updates[`PublicTracking/${a}/EstimatedMinutes`] = newPrep;
-            updates[`PublicTracking/${a}/DelayMinutes`] = currentDelay;
-            updates[`PublicTracking/${a}/TargetDeliveryMinutes`] = newTargetDeliveryMinutes;
-            updates[`PublicTracking/${a}/TargetDeliveryTime`] = newTargetTime;
-            updates[`PublicTracking/${a}/ChefNote`] = `جاري إضافة لمسات الجودة النهائية (+${currentDelay} د)`;
-            updates[`PublicTracking/${a}/LastUpdate`] = new Date().toISOString();
-          });
-        }
-      }
+        // Update PublicTracking so customer phone/screen live tracker updates instantly
+        updates[`PublicTracking/${k}/estimatedKitchenMinutes`] = newPrep;
+        updates[`PublicTracking/${k}/EstimatedMinutes`] = newPrep;
+        updates[`PublicTracking/${k}/delayMinutes`] = currentDelay;
+        updates[`PublicTracking/${k}/DelayMinutes`] = currentDelay;
+        updates[`PublicTracking/${k}/targetDeliveryMinutes`] = newTargetDeliveryMinutes;
+        updates[`PublicTracking/${k}/TargetDeliveryMinutes`] = newTargetDeliveryMinutes;
+        updates[`PublicTracking/${k}/targetDeliveryTime`] = newTargetTime;
+        updates[`PublicTracking/${k}/TargetDeliveryTime`] = newTargetTime;
+        updates[`PublicTracking/${k}/ChefNote`] = `جاري إضافة لمسات الجودة النهائية (+${currentDelay} د)`;
+        updates[`PublicTracking/${k}/LastUpdate`] = nowIso;
+      });
 
       if (order.orderKey) {
         updates[`Orders/${order.orderKey}/estimatedKitchenMinutes`] = newPrep;
@@ -674,13 +737,15 @@ export default function KdsPage() {
       }
 
       // Notify Desktop POS
-      updates[`KitchenUpdates/${order.id}_delay`] = {
-        OrderNumber: order.id,
-        Action: 'DelayPrep',
-        AdditionalMinutes: minutesToAdd,
-        NewEstimatedMinutes: newPrep,
-        Timestamp: new Date().toISOString()
-      };
+      syncKeys.forEach(k => {
+        updates[`KitchenUpdates/${k}_delay`] = {
+          OrderNumber: order.id,
+          Action: 'DelayPrep',
+          AdditionalMinutes: minutesToAdd,
+          NewEstimatedMinutes: newPrep,
+          Timestamp: nowIso
+        };
+      });
 
       await update(ref(db), updates);
       if (soundEnabled) playKitchenChime();
@@ -694,33 +759,29 @@ export default function KdsPage() {
   // Action: Mark as Ready (triggers customer phone buzzer & instant POS sync!)
   const handleMarkReady = async (order) => {
     try {
+      const syncKeys = getOrderSyncKeys(order);
       const updates = {};
-      updates[`OrderTracking/${order.id}/Status`] = 'Ready';
-      updates[`PublicTracking/${order.id}/Status`] = 'Ready';
-      updates[`PublicTracking/${order.id}/LastUpdate`] = new Date().toISOString();
-      // Sync aliases (e.g. 18, 0018, 0018-ORD) for customer digital pager
-      const digitMatch = String(order.id).match(/\d+/);
-      if (digitMatch) {
-        const num = parseInt(digitMatch[0], 10);
-        if (!isNaN(num)) {
-          const p4 = String(num).padStart(4, '0');
-          const plain = String(num);
-          const aliases = [p4, plain, `${p4}-ORD`, `${plain}-ORD`, `ORD-${p4}`, `ORD-${plain}`];
-          aliases.forEach(a => {
-            updates[`PublicTracking/${a}/Status`] = 'Ready';
-            updates[`PublicTracking/${a}/LastUpdate`] = new Date().toISOString();
-          });
-        }
-      }
+      const nowIso = new Date().toISOString();
+
+      syncKeys.forEach(k => {
+        updates[`OrderTracking/${k}/Status`] = 'Ready';
+        updates[`OrderTracking/${k}/LastUpdate`] = nowIso;
+        updates[`PublicTracking/${k}/Status`] = 'Ready';
+        updates[`PublicTracking/${k}/LastUpdate`] = nowIso;
+      });
+
       if (order.orderKey) {
         updates[`Orders/${order.orderKey}/Status`] = 'Ready';
       }
+
       // Instant push notification queue for Desktop POS
-      updates[`KitchenUpdates/${order.id}`] = {
-        OrderNumber: order.id,
-        Status: 'Ready',
-        Timestamp: new Date().toISOString()
-      };
+      syncKeys.forEach(k => {
+        updates[`KitchenUpdates/${k}`] = {
+          OrderNumber: order.id,
+          Status: 'Ready',
+          Timestamp: nowIso
+        };
+      });
 
       await update(ref(db), updates);
       if (soundEnabled) playKitchenChime();
@@ -732,35 +793,31 @@ export default function KdsPage() {
   // Action: Mark as Served / Completed (instantly updates Desktop POS & completes order)
   const handleMarkServed = async (order) => {
     try {
+      const syncKeys = getOrderSyncKeys(order);
       const updates = {};
-      updates[`OrderTracking/${order.id}/Status`] = 'Completed';
-      updates[`PublicTracking/${order.id}/Status`] = 'Completed';
-      updates[`PublicTracking/${order.id}/LastUpdate`] = new Date().toISOString();
-      // Sync aliases (e.g. 18, 0018, 0018-ORD)
-      const digitMatchServed = String(order.id).match(/\d+/);
-      if (digitMatchServed) {
-        const num = parseInt(digitMatchServed[0], 10);
-        if (!isNaN(num)) {
-          const p4 = String(num).padStart(4, '0');
-          const plain = String(num);
-          const aliases = [p4, plain, `${p4}-ORD`, `${plain}-ORD`, `ORD-${p4}`, `ORD-${plain}`];
-          aliases.forEach(a => {
-            updates[`PublicTracking/${a}/Status`] = 'Completed';
-            updates[`PublicTracking/${a}/LastUpdate`] = new Date().toISOString();
-          });
-        }
-      }
+      const nowIso = new Date().toISOString();
+
+      syncKeys.forEach(k => {
+        updates[`OrderTracking/${k}/Status`] = 'Completed';
+        updates[`OrderTracking/${k}/LastUpdate`] = nowIso;
+        updates[`PublicTracking/${k}/Status`] = 'Completed';
+        updates[`PublicTracking/${k}/LastUpdate`] = nowIso;
+      });
+
       if (order.orderKey) {
         updates[`Orders/${order.orderKey}/Status`] = 'Completed';
       }
-      // Instant push notification queue for Desktop POS
-      updates[`KitchenUpdates/${order.id}`] = {
-        OrderNumber: order.id,
-        Status: 'Completed',
-        Timestamp: new Date().toISOString()
-      };
+
+      syncKeys.forEach(k => {
+        updates[`KitchenUpdates/${k}`] = {
+          OrderNumber: order.id,
+          Status: 'Completed',
+          Timestamp: nowIso
+        };
+      });
 
       await update(ref(db), updates);
+      if (soundEnabled) playKitchenChime();
     } catch (e) {
       alert('خطأ في إتمام الطلب: ' + e.message);
     }
