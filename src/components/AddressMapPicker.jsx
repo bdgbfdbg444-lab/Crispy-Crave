@@ -427,6 +427,15 @@ export default function AddressMapPicker({
             fillColor: '#10B981',
             fillOpacity: 0.15
           }).addTo(map);
+
+          poly.on('click', (e) => {
+            const m = markerRef.current;
+            if (m) m.setLatLng(e.latlng);
+            if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+            debounceTimerRef.current = setTimeout(() => {
+              reverseGeocode(e.latlng.lat, e.latlng.lng);
+            }, 300);
+          });
           poly.bindTooltip(`📍 ${z.name || ''}`, {
             permanent: false,
             direction: 'center',

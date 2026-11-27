@@ -253,6 +253,14 @@
     "TimingConfig": {
       ".read": true,
       ".write": false
+    },
+    "_systemState": {
+      ".read": true,
+      ".write": false
+    },
+    "FreeDelivery": {
+      ".read": true,
+      ".write": false
     }
   }
 }
