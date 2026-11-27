@@ -132,6 +132,7 @@ export default function AddressMapPicker({
   };
 
   // Reverse geocoding function with Alexandria Geofencing
+  // Reverse geocoding function with Alexandria Geofencing
   const reverseGeocode = async (lat, lng) => {
     setGeocoding(true);
     setGpsError('');
@@ -139,8 +140,9 @@ export default function AddressMapPicker({
     // Check Alexandria bounds (Lat ~ 30.85 to 31.45, Lng ~ 29.50 to 30.40)
     const isInsideAlexandria = lat >= 30.85 && lat <= 31.45 && lng >= 29.50 && lng <= 30.40;
     if (!isInsideAlexandria && !isCatering) {
-      setGpsError('⚠️ موقع الدبوس يقع خارج نطاق محافظة الإسكندرية ومناطق توصيل المطعم.');
+      setGpsError(lang === 'en' ? '⚠️ Pin is outside Alexandria delivery boundaries.' : '⚠️ موقع الدبوس يقع خارج نطاق محافظة الإسكندرية ومناطق توصيل المطعم.');
     }
+
     // Tier 0: Direct Polygon Geofencing boundary check (highest precision - 100% authoritative)
     let zoneDetected = '';
     for (const z of zonesList) {
@@ -151,41 +153,64 @@ export default function AddressMapPicker({
       }
     }
 
+    let streetName = '';
+    let neighborhoodName = '';
+    let normSearchPool = '';
+
+    // Non-blocking reverse geocoding for street name and neighborhood
     try {
-      const res = await fetch(`https://nominatim.openstreetmap.org/reverse?format=json&lat=${lat}&lon=${lng}&accept-language=ar`, {
-        headers: { 'Accept-Language': 'ar' }
-      });
-      const data = await res.json();
-      
-      let streetName = '';
-      let neighborhoodName = '';
+      let data = null;
+
+      // 1. Try Nominatim with 3s timeout
+      try {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 3000);
+        const res = await fetch(`https://nominatim.openstreetmap.org/reverse?format=json&lat=${lat}&lon=${lng}&accept-language=ar`, {
+          headers: { 'Accept-Language': 'ar' },
+          signal: controller.signal
+        });
+        clearTimeout(timeoutId);
+        if (res.ok) {
+          data = await res.json();
+        }
+      } catch (nomErr) {
+        console.warn('Nominatim reverse geocode blocked/failed, trying CORS fallback...', nomErr);
+      }
+
+      // 2. Try BigDataCloud (CORS-friendly free reverse geocoding) if Nominatim failed
+      if (!data) {
+        try {
+          const controller = new AbortController();
+          const timeoutId = setTimeout(() => controller.abort(), 3000);
+          const res = await fetch(`https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=${lat}&longitude=${lng}&localityLanguage=ar`, {
+            signal: controller.signal
+          });
+          clearTimeout(timeoutId);
+          if (res.ok) {
+            const bdcData = await res.json();
+            if (bdcData) {
+              data = {
+                address: {
+                  road: bdcData.locality || '',
+                  suburb: bdcData.locality || '',
+                  district: bdcData.city || '',
+                  city_district: bdcData.principalSubdivision || ''
+                },
+                display_name: [bdcData.locality, bdcData.city, bdcData.principalSubdivision].filter(Boolean).join(', ')
+              };
+            }
+          }
+        } catch (bdcErr) {
+          console.warn('Fallback reverse geocode also failed:', bdcErr);
+        }
+      }
 
       if (data && data.address) {
         const addr = data.address;
         streetName = addr.road || addr.pedestrian || addr.street || '';
         neighborhoodName = addr.suburb || addr.neighbourhood || addr.quarter || addr.city_district || addr.district || '';
         setRawAreaName(neighborhoodName);
-        
-        if (isCatering) {
-          const cateringZone = zoneDetected || neighborhoodName || (addr.suburb) || (addr.city) || (addr.town) || (addr.state) || (lang === 'en' ? 'Event Location' : 'موقع المناسبة المحدد');
-          setDetectedZoneName(cateringZone);
-          setIsOutOfZone(false);
-          setGpsError('');
 
-          const next = {
-            ...formData,
-            lat,
-            lng,
-            mapsUrl: `https://maps.google.com/?q=${lat},${lng}`,
-            street: streetName || formData.street,
-            zone: cateringZone,
-            isOutOfZone: false
-          };
-          updateParent(next);
-          return;
-        }
-
-        // Build address search pool strictly from actual physical pin location (NOT the search query text!)
         const searchPool = [
           streetName,
           addr.road,
@@ -197,70 +222,38 @@ export default function AddressMapPicker({
           data.display_name
         ].filter(Boolean).join(' ');
 
-        const normSearchPool = normalizeArabic(searchPool);
+        normSearchPool = normalizeArabic(searchPool);
+      }
+    } catch (fetchErr) {
+      console.warn('Geocoding fetch error:', fetchErr);
+    }
 
-        // Tier 1: Match by district knowledge base (subAreas & radius) ONLY for zones WITHOUT a custom polygon
-        if (!zoneDetected) {
-          for (const z of zonesList) {
-            // CRITICAL: Any zone that has a drawn polygon can ONLY be matched by Tier 0!
-            // If the pin is outside its polygon, it MUST NEVER match via district radius or subAreas!
-            if (z.polygonCoordinatesJson || z.polygonCoordinates) continue;
-
-            const normZName = normalizeArabic(z.name || '');
-            
-            const districtKey = Object.keys(ALEXANDRIA_DISTRICTS).find(k => {
-              const d = ALEXANDRIA_DISTRICTS[k];
-              return normalizeArabic(k) === normZName || d.aliases.some(a => normalizeArabic(a) === normZName);
-            });
-
-            if (districtKey) {
-              const districtInfo = ALEXANDRIA_DISTRICTS[districtKey];
-              
-              // 1. Check if any subArea matches the street or address pool
-              const hasSubAreaMatch = districtInfo.subAreas.some(sub => normSearchPool.includes(normalizeArabic(sub)));
-              if (hasSubAreaMatch) {
-                zoneDetected = z.name;
-                break;
-              }
-
-              // 2. Check if pin coordinates are within district radius
-              if (lat && lng && districtInfo.center) {
-                const dist = calculateDistanceKm(lat, lng, districtInfo.center.lat, districtInfo.center.lng);
-                if (dist <= districtInfo.radiusKm) {
-                  zoneDetected = z.name;
-                  break;
-                }
-              }
-            }
-          }
-        }
-
-        // Tier 2: Fallback to token text matching ONLY for zones WITHOUT a custom polygon
-        if (!zoneDetected) {
-          for (const z of zonesList) {
-            // CRITICAL: Skip polygon zones here too!
-            if (z.polygonCoordinatesJson || z.polygonCoordinates) continue;
-
-            const normZoneName = normalizeArabic(z.name || '');
-            const tokens = normZoneName.split(/\s+/).filter(t => t.length > 2);
-            const matched = tokens.length > 0 && tokens.some(t => normSearchPool.includes(t));
-            if (matched) {
-              zoneDetected = z.name;
-              break;
-            }
+    // 3. Offline Alexandria Districts Fallback (Nearest District by Lat/Lng)
+    if (!neighborhoodName) {
+      let minD = 9999;
+      let nearestDistrict = '';
+      for (const [dName, dInfo] of Object.entries(ALEXANDRIA_DISTRICTS)) {
+        if (dInfo.center) {
+          const d = calculateDistanceKm(lat, lng, dInfo.center.lat, dInfo.center.lng);
+          if (d < minD) {
+            minD = d;
+            nearestDistrict = dName;
           }
         }
       }
-
-      setDetectedZoneName(zoneDetected);
-
-      if (!zoneDetected) {
-        setIsOutOfZone(true);
-        setGpsError(neighborhoodName ? (lang === 'en' ? `⚠️ This location is in (${neighborhoodName}) which is Out of Delivery Zone.` : `⚠️ هذا الموقع يقع في (${neighborhoodName}) وهي خارج نطاق التوصيل المتاح حالياً.`) : (lang === 'en' ? '⚠️ This location is outside our delivery zones.' : '⚠️ هذا الموقع خارج نطاق مناطق التوصيل المتاحة للمطعم.'));
-      } else {
-        setIsOutOfZone(false);
-        setGpsError('');
+      if (minD <= 5.0) {
+        neighborhoodName = nearestDistrict;
+        setRawAreaName(nearestDistrict);
+        normSearchPool = normalizeArabic(nearestDistrict);
       }
+    }
+
+    // Catering Mode shortcut
+    if (isCatering) {
+      const cateringZone = zoneDetected || neighborhoodName || (lang === 'en' ? 'Event Location' : 'موقع المناسبة المحدد');
+      setDetectedZoneName(cateringZone);
+      setIsOutOfZone(false);
+      setGpsError('');
 
       const next = {
         ...formData,
@@ -268,15 +261,87 @@ export default function AddressMapPicker({
         lng,
         mapsUrl: `https://maps.google.com/?q=${lat},${lng}`,
         street: streetName || formData.street,
-        zone: zoneDetected || (allowManualOverride ? formData.zone : ''),
-        isOutOfZone: !zoneDetected
+        zone: cateringZone,
+        isOutOfZone: false
       };
       updateParent(next);
-    } catch (err) {
-      console.warn('Reverse geocoding error:', err);
-    } finally {
       setGeocoding(false);
+      return;
     }
+
+    // Tier 1: Match by district knowledge base (subAreas & radius) ONLY for zones WITHOUT a custom polygon
+    if (!zoneDetected) {
+      for (const z of zonesList) {
+        if (z.polygonCoordinatesJson || z.polygonCoordinates) continue;
+
+        const normZName = normalizeArabic(z.name || '');
+        const districtKey = Object.keys(ALEXANDRIA_DISTRICTS).find(k => {
+          const d = ALEXANDRIA_DISTRICTS[k];
+          return normalizeArabic(k) === normZName || d.aliases.some(a => normalizeArabic(a) === normZName);
+        });
+
+        if (districtKey) {
+          const districtInfo = ALEXANDRIA_DISTRICTS[districtKey];
+
+          // 1. Check if any subArea matches the street or address pool
+          if (normSearchPool) {
+            const hasSubAreaMatch = districtInfo.subAreas.some(sub => normSearchPool.includes(normalizeArabic(sub)));
+            if (hasSubAreaMatch) {
+              zoneDetected = z.name;
+              break;
+            }
+          }
+
+          // 2. Check if pin coordinates are within district radius
+          if (lat && lng && districtInfo.center) {
+            const dist = calculateDistanceKm(lat, lng, districtInfo.center.lat, districtInfo.center.lng);
+            if (dist <= districtInfo.radiusKm) {
+              zoneDetected = z.name;
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    // Tier 2: Fallback to token text matching ONLY for zones WITHOUT a custom polygon
+    if (!zoneDetected && normSearchPool) {
+      for (const z of zonesList) {
+        if (z.polygonCoordinatesJson || z.polygonCoordinates) continue;
+
+        const normZoneName = normalizeArabic(z.name || '');
+        const tokens = normZoneName.split(/\s+/).filter(t => t.length > 2);
+        const matched = tokens.length > 0 && tokens.some(t => normSearchPool.includes(t));
+        if (matched) {
+          zoneDetected = z.name;
+          break;
+        }
+      }
+    }
+
+    // Update UI states
+    setDetectedZoneName(zoneDetected);
+
+    if (!zoneDetected) {
+      setIsOutOfZone(true);
+      setGpsError(neighborhoodName ? (lang === 'en' ? `⚠️ This location is in (${neighborhoodName}) which is Out of Delivery Zone.` : `⚠️ هذا الموقع يقع في (${neighborhoodName}) وهي خارج نطاق التوصيل المتاح حالياً.`) : (lang === 'en' ? '⚠️ This location is outside our delivery zones.' : '⚠️ هذا الموقع خارج نطاق مناطق التوصيل المتاحة للمطعم.'));
+    } else {
+      setIsOutOfZone(false);
+      setGpsError('');
+    }
+
+    // 100% GUARANTEED updateParent call
+    const next = {
+      ...formData,
+      lat,
+      lng,
+      mapsUrl: `https://maps.google.com/?q=${lat},${lng}`,
+      street: streetName || formData.street,
+      zone: zoneDetected || (allowManualOverride ? formData.zone : ''),
+      isOutOfZone: !zoneDetected
+    };
+    updateParent(next);
+    setGeocoding(false);
   };
 
   // Initialize Map
